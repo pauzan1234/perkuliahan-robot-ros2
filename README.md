@@ -170,3 +170,148 @@ lalu copy hasilnya, buka windows powershell, ketikkan:
 ```bash
 scp raspi@10.104.62.179:~/foto.jpg $HOME\Downloads\
 ```
+
+## Stream video pada browser
+
+1. Install opencv
+   pada terminal, ketikkan:
+
+   ```bash
+   sudo apt install -y python3-opencv
+   ```
+
+2. Lalu copas ini di terminal PI
+
+   ```bash
+   cat > ~/stream.py << 'EOF'
+   #!/usr/bin/env python3
+   """Live stream Pi Camera ke browser (MJPEG).
+   Buka di browser: http://IP_RASPI:8000
+   Pakai: python3 stream.py [-W 640] [-H 480] [-f 20] [-q 70] [-p 8000]
+   """
+   import argparse
+   import threading
+   import time
+   from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+   import cv2
+
+   HTML = b"""<!DOCTYPE html>
+
+   <html><head><meta charset="utf-8"><title>Pi Camera</title>
+   <meta name="viewport" content="width=device-width, initial-scale=1"></head>
+   <body style="margin:0;background:#111;color:#ccc;font-family:sans-serif;text-align:center">
+   <p>Pi Camera Live &middot; <a style="color:#8cf" href="/snapshot.jpg" download>Simpan foto</a></p>
+   <img src="/stream" style="max-width:100%;height:auto">
+   </body></html>"""
+
+   class Kamera:
+   def **init**(self, idx, lebar, tinggi, fps, kualitas):
+   self.cap = cv2.VideoCapture(idx, cv2.CAP_V4L2)
+   if not self.cap.isOpened():
+   raise SystemExit("ERROR: kamera tidak bisa dibuka (sedang dipakai program lain?)")
+   self.cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(\*"MJPG"))
+   self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, lebar)
+   self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, tinggi)
+   self.cap.set(cv2.CAP_PROP_FPS, fps)
+   self.param = [cv2.IMWRITE_JPEG_QUALITY, kualitas]
+   self.jpeg = None
+   self.cond = threading.Condition()
+   threading.Thread(target=self.\_loop, daemon=True).start()
+
+      def _loop(self):
+         while True:
+               ok, frame = self.cap.read()
+               if not ok:
+                  time.sleep(0.1)
+                  continue
+               ok, buf = cv2.imencode(".jpg", frame, self.param)
+               if not ok:
+                  continue
+               with self.cond:
+                  self.jpeg = buf.tobytes()
+                  self.cond.notify_all()
+
+      def tunggu_frame(self):
+         with self.cond:
+               self.cond.wait(timeout=2)
+               return self.jpeg
+
+   kamera = None
+
+   class Handler(BaseHTTPRequestHandler):
+   def \_kirim(self, tipe, isi):
+   self.send_response(200)
+   self.send_header("Content-Type", tipe)
+   self.send_header("Content-Length", str(len(isi)))
+   self.send_header("Cache-Control", "no-cache")
+   self.end_headers()
+   self.wfile.write(isi)
+
+      def do_GET(self):
+         if self.path == "/":
+               self._kirim("text/html; charset=utf-8", HTML)
+         elif self.path == "/snapshot.jpg":
+               jpg = kamera.jpeg or kamera.tunggu_frame()
+               if jpg:
+                  self._kirim("image/jpeg", jpg)
+               else:
+                  self.send_error(503, "Belum ada frame")
+         elif self.path == "/stream":
+               self.send_response(200)
+               self.send_header("Cache-Control", "no-cache")
+               self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
+               self.end_headers()
+               try:
+                  while True:
+                     jpg = kamera.tunggu_frame()
+                     if jpg is None:
+                           continue
+                     self.wfile.write(
+                           b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: "
+                           + str(len(jpg)).encode() + b"\r\n\r\n" + jpg + b"\r\n"
+                     )
+               except (BrokenPipeError, ConnectionResetError):
+                  pass
+         else:
+               self.send_error(404)
+
+      def log_message(self, *args):
+         pass
+
+   def main():
+   global kamera
+   p = argparse.ArgumentParser()
+   p.add_argument("-W", "--lebar", type=int, default=640)
+   p.add_argument("-H", "--tinggi", type=int, default=480)
+   p.add_argument("-f", "--fps", type=int, default=20)
+   p.add_argument("-q", "--kualitas", type=int, default=70, help="kualitas JPEG 1-100")
+   p.add_argument("-p", "--port", type=int, default=8000)
+   args = p.parse_args()
+
+      kamera = Kamera(0, args.lebar, args.tinggi, args.fps, args.kualitas)
+      server = ThreadingHTTPServer(("0.0.0.0", args.port), Handler)
+      server.daemon_threads = True
+      print(f"Stream jalan. Buka di browser: http://IP_RASPI:{args.port}")
+      print("Ctrl+C untuk berhenti.")
+      try:
+         server.serve_forever()
+      except KeyboardInterrupt:
+         print("\nBerhenti.")
+
+   if **name** == "**main**":
+   main()
+   EOF
+   ```
+
+3. Jalankan di terminal
+
+   ```bash
+   python3 ~/stream.py
+   ```
+
+4. Buka IP berikut di browser
+
+   ```bash
+   http://10.104.62.179:8000
+   ```
