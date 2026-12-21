@@ -397,3 +397,225 @@ scp raspi@10.104.62.179:~/foto.jpg $HOME\Downloads\
    ```bash
    http://10.104.62.179:8000
    ```
+
+# Instalasi wireless keyboard
+
+1. Di terminal raspberry, ketikkan:
+
+   ```bash
+   ls /dev/input/
+   ```
+
+   Sekarang harus muncul beberapa eventX. Kalau tadi belum dilakukan, instal library dan beri izin akses:
+
+   ```bash
+   sudo apt install -y python3-evdev
+   sudo usermod -aG input $USER
+   ```
+
+   Setelah menjalankan usermod, logout lalu login SSH lagi.
+
+2. buat skrip untuk tes apakah keyboard dapat menggerakkan robot atau tidak
+
+   Skrip ini membaca keyboard dan mouse, lalu menampilkan nilai steering dan throttle seperti yang nanti akan disimpan ke dataset. Tempel seluruh blok ini ke terminal Pi:
+
+   ```bash
+   cat > ~/kontrol_test.py << 'EOF'
+   #!/usr/bin/env python3
+   """Tes kendali robot pakai keyboard + mouse wireless (dongle USB di Pi).
+
+   Kontrol:
+   W / panah atas    : maju (selama ditahan)
+   S / panah bawah   : mundur (selama ditahan)
+   A / D, panah kiri/kanan : belok (kembali lurus otomatis saat dilepas)
+   Geser mouse kiri/kanan  : belok halus (tetap di posisi, klik kanan = lurus)
+   + / -             : naikkan / turunkan kecepatan
+   R / klik kiri     : mulai / berhenti REC (di skrip ini hanya tampilan)
+   Spasi             : STOP darurat
+   Q / Esc           : keluar
+   """
+   import selectors
+   import time
+
+   from evdev import InputDevice, ecodes, list_devices
+
+   HZ = 20                 # update 20x per detik
+   LAJU_BELOK = 2.0        # kecepatan perubahan steering keyboard (per detik)
+   LAJU_LURUS = 3.0        # kecepatan kembali lurus saat tombol dilepas
+   SENS_MOUSE = 0.004      # sensitivitas mouse (steering per piksel)
+
+
+   def cari_perangkat():
+      hasil = []
+      for path in list_devices():
+         dev = InputDevice(path)
+         caps = dev.capabilities()
+         keys = caps.get(ecodes.EV_KEY, [])
+         rels = caps.get(ecodes.EV_REL, [])
+         if ecodes.KEY_A in keys or ecodes.REL_X in rels:
+               hasil.append(dev)
+      return hasil
+
+
+   def batas(x, lo=-1.0, hi=1.0):
+      return max(lo, min(hi, x))
+
+
+   def bar(nilai, lebar=10):
+      pos = int(round((nilai + 1) / 2 * (2 * lebar)))
+      s = [" "] * (2 * lebar + 1)
+      s[lebar] = "|"
+      s[pos] = "#"
+      return "[" + "".join(s) + "]"
+
+
+   def main():
+      devs = cari_perangkat()
+      if not devs:
+         raise SystemExit("Keyboard/mouse tidak ditemukan. Cek: ls /dev/input/ "
+                           "(dan pastikan user ada di grup 'input')")
+
+      sel = selectors.DefaultSelector()
+      for d in devs:
+         print(f"Dipakai: {d.name} ({d.path})")
+         try:
+               d.grab()        # supaya ketikan tidak masuk ke console Pi
+         except OSError:
+               pass
+         sel.register(d, selectors.EVENT_READ)
+
+      print(__doc__)
+      ditekan = set()
+      steering = 0.0
+      kecepatan = 0.5
+      rec = False
+      sumber_belok = "keyboard"
+      keluar = False
+      dt = 1.0 / HZ
+      berikut = time.monotonic()
+
+      try:
+         while not keluar:
+               sisa = max(0.0, berikut - time.monotonic())
+               for key, _ in sel.select(timeout=sisa):
+                  for e in key.fileobj.read():
+                     if e.type == ecodes.EV_KEY:
+                           if e.value == 1:
+                              ditekan.add(e.code)
+                              if e.code in (ecodes.KEY_Q, ecodes.KEY_ESC):
+                                 keluar = True
+                              elif e.code in (ecodes.KEY_R, ecodes.BTN_LEFT):
+                                 rec = not rec
+                              elif e.code == ecodes.KEY_SPACE:
+                                 steering, rec = 0.0, False
+                              elif e.code == ecodes.BTN_RIGHT:
+                                 steering = 0.0
+                              elif e.code in (ecodes.KEY_EQUAL, ecodes.KEY_KPPLUS):
+                                 kecepatan = batas(kecepatan + 0.1, 0.1, 1.0)
+                              elif e.code in (ecodes.KEY_MINUS, ecodes.KEY_KPMINUS):
+                                 kecepatan = batas(kecepatan - 0.1, 0.1, 1.0)
+                           elif e.value == 0:
+                              ditekan.discard(e.code)
+                     elif e.type == ecodes.EV_REL and e.code == ecodes.REL_X:
+                           steering = batas(steering + e.value * SENS_MOUSE)
+                           sumber_belok = "mouse"
+
+               now = time.monotonic()
+               if now < berikut:
+                  continue
+               berikut += dt
+               if now - berikut > 0.5:
+                  berikut = now + dt
+
+               kiri = ecodes.KEY_A in ditekan or ecodes.KEY_LEFT in ditekan
+               kanan = ecodes.KEY_D in ditekan or ecodes.KEY_RIGHT in ditekan
+               if kiri and not kanan:
+                  steering = batas(steering - LAJU_BELOK * dt)
+                  sumber_belok = "keyboard"
+               elif kanan and not kiri:
+                  steering = batas(steering + LAJU_BELOK * dt)
+                  sumber_belok = "keyboard"
+               elif sumber_belok == "keyboard":
+                  if steering > 0:
+                     steering = max(0.0, steering - LAJU_LURUS * dt)
+                  else:
+                     steering = min(0.0, steering + LAJU_LURUS * dt)
+
+               maju = ecodes.KEY_W in ditekan or ecodes.KEY_UP in ditekan
+               mundur = ecodes.KEY_S in ditekan or ecodes.KEY_DOWN in ditekan
+               if ecodes.KEY_SPACE in ditekan:
+                  throttle = 0.0
+               elif maju and not mundur:
+                  throttle = kecepatan
+               elif mundur and not maju:
+                  throttle = -kecepatan
+               else:
+                  throttle = 0.0
+
+               status = "REC ●" if rec else "     "
+               print(f"\r{status} steer {steering:+.2f} {bar(steering)} "
+                     f"throttle {throttle:+.2f}  (maks {kecepatan:.1f}) ",
+                     end="", flush=True)
+      except KeyboardInterrupt:
+         pass
+      finally:
+         for d in devs:
+               try:
+                  d.ungrab()
+               except OSError:
+                  pass
+         print("\nSelesai.")
+
+
+   if __name__ == "__main__":
+      main()
+   EOF
+   ```
+
+3. Jalankan via SSH
+
+   ```bash
+   python3 ~/kontrol_test.py
+   ```
+
+# Ambil dataset
+
+1. Upload kode bernama `bash robot_dataset.ino` ke arduino
+2. buat file bernama `bash rekam_dataset.py` di dalam folder Home di raspberry
+3. isi dengan kode yang ada di dalam folder ambil_dataset/rekam_dataset.py
+4. persiapan di raspberry, cukup lakukan sekali:
+
+   ```bash
+   sudo apt install -y python3-serial python3-opencv python3-evdev
+   sudo usermod -aG dialout,input $USER
+   ```
+
+   Setelah itu logout lalu login SSH lagi.
+
+5. Lakukan perekaman dataset:
+
+   ```bash
+   python3 ~/rekam_dataset.py
+   ```
+
+   Keterangan:
+   W = maju
+   S = Mundur
+   A = belok kiri
+   D = belok kanan
+   R = mulai rekam
+   R = stop rekam
+   Spasi = Stop robot
+   C = robot lurus jalan terus
+   Q = Keluar
+
+6. Dataset yang diperoleh bentuknya seperti ini:
+   ```bash
+   ~/dataset/sesi_20261221_204500/
+    images/000000.jpg, 000001.jpg, ...
+    labels.csv  -> filename, timestamp, steering, throttle, pwm_kiri, pwm_kanan, jarak_cm
+   ```
+7. Copas hasilnya ke laptop/komputer:
+   ```bash
+   scp -r raspi@10.104.62.179:~/dataset $HOME\Downloads\
+   ```
